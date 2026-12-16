@@ -1,17 +1,11 @@
 """
-Nightshade Seed Engine - main.py  v3
+Nightshade Seed Engine - main.py  v5
 Multi-pair controller: EURUSD, GBPUSD, USDJPY, AUDUSD
 
-Changes vs v2:
-  - SYMBOLS list replaces single SYMBOL — all four pairs monitored each cycle
-  - RISK_PCT lowered to 1.0% per trade
-  - MAX_DAILY_TRADES = 3 enforced in Layer 3 (risk.py); main.py checks the
-    gate before even calling evaluate_risk so no wasted computation
-  - Per-symbol last_evaluated_candle_time dict replaces single scalar
-  - Position monitor loops over all four symbols
-  - ATR regime filter preserved exactly — only regime_ok candles trade
-  - Single MT5 init/shutdown lifecycle preserved
-  - All logging to rotating file preserved
+Changes vs v4:
+  - Removed MAX_DAILY_TRADES cap (unlimited trades allowed unless a stop rule hits)
+  - Enforces balance/P&L stop rules (Reason L, Reason LL, Reason P, Reason PP)
+    and logs the exact stop reason in terminal/log whenever trading is stopped
 """
 
 import MetaTrader5 as mt5
@@ -26,8 +20,11 @@ from logging.handlers import RotatingFileHandler
 from risk import (
     evaluate_risk,
     load_daily_state,
-    CIRCUIT_BREAKER_ACTIVE_KEY,
-    MAX_DAILY_TRADES,
+    reconcile_state_from_history,
+    realized_pnl_for_position,
+    record_trade_closed,
+    get_stop_reason,
+    MAX_TOTAL_OPEN_RISK_PCT,
 )
 from execution import execute_order
 
@@ -41,7 +38,7 @@ CANDLE_SECONDS   = 900          # 15 minutes
 WAKEUP_BUFFER    = 2            # seconds after candle close before reading
 POSITION_CHECK_S = 30           # position monitor interval between candles
 
-RISK_PCT         = 1.0          # % of equity risked per trade (1% per pair)
+RISK_PCT         = 1.0          # % of equity risked per trade
 RR_RATIO         = 1.5          # reward-to-risk ratio for static TP
 BB_PERIOD        = 20           # Bollinger Band / Z-score lookback periods
 BB_STD_MULT      = 2.5          # Z-score entry threshold (±2.5 std dev)
@@ -79,11 +76,10 @@ log.addHandler(console_handler)
 
 # ---------------------------------------------------------------------------
 # STATE
-# Per-symbol dict so each pair tracks its own last-evaluated candle time.
-# Prevents the same candle being evaluated twice for any individual symbol.
 # ---------------------------------------------------------------------------
 
 last_evaluated: dict[str, object] = {sym: None for sym in SYMBOLS}
+known_positions: set[int] = set()
 
 # ---------------------------------------------------------------------------
 # MT5 CONNECTION MANAGEMENT
@@ -91,8 +87,7 @@ last_evaluated: dict[str, object] = {sym: None for sym in SYMBOLS}
 
 def startup_mt5() -> bool:
     """
-    Initializes MT5 exactly once at program startup.
-    Verifies all four symbols are available before returning True.
+    Initializes MT5 once at program startup and verifies all four symbols.
     """
     if not mt5.initialize():
         code, msg = mt5.last_error()
@@ -126,7 +121,6 @@ def startup_mt5() -> bool:
         f"Equity: {account.equity:.2f} | Leverage: 1:{account.leverage}"
     )
 
-    # Verify every symbol is available
     for sym in SYMBOLS:
         info = mt5.symbol_info(sym)
         if info is None:
@@ -153,7 +147,6 @@ def startup_mt5() -> bool:
 def check_connection() -> bool:
     """
     Lightweight connection check before every cycle.
-    Attempts one reconnect if terminal reports disconnected.
     """
     info = mt5.terminal_info()
     if info is None:
@@ -176,10 +169,8 @@ def check_connection() -> bool:
 def seconds_until_next_candle() -> float:
     """
     Returns seconds until the next 15-minute candle closes + WAKEUP_BUFFER.
-    The engine evaluates all four symbols on the same candle schedule because
-    all four pairs use the same 15-minute timeframe.
     """
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc)
     secs_past_hour = now.minute * 60 + now.second
     for boundary in [0, 900, 1800, 2700, 3600]:
         target = boundary + WAKEUP_BUFFER
@@ -193,11 +184,8 @@ def seconds_until_next_candle() -> float:
 
 def monitor_all_positions(sma_values: dict[str, float]) -> None:
     """
-    Checks every open position across all four symbols.
-    Closes a position if price has returned to the 20-period SMA
-    (the mean-reversion target).
-
-    sma_values: dict mapping symbol -> current SMA from latest candle data.
+    Checks every open position across all four symbols and closes if price
+    returns to the 20-period SMA.
     """
     positions = mt5.positions_get()
     if not positions:
@@ -231,16 +219,16 @@ def monitor_all_positions(sma_values: dict[str, float]) -> None:
 
         if close_condition:
             close_req = {
-                "action":   mt5.TRADE_ACTION_DEAL,
-                "symbol":   sym,
-                "volume":   pos.volume,
-                "type":     mt5.ORDER_TYPE_SELL if pos.type == mt5.ORDER_TYPE_BUY
-                            else mt5.ORDER_TYPE_BUY,
-                "position": pos.ticket,
-                "price":    tick.bid if pos.type == mt5.ORDER_TYPE_BUY else tick.ask,
-                "deviation": 20,
-                "magic":    MAGIC_NUMBER,
-                "comment":  "NSD_DYN_TP",
+                "action":       mt5.TRADE_ACTION_DEAL,
+                "symbol":       sym,
+                "volume":       pos.volume,
+                "type":         mt5.ORDER_TYPE_SELL if pos.type == mt5.ORDER_TYPE_BUY
+                                else mt5.ORDER_TYPE_BUY,
+                "position":     pos.ticket,
+                "price":        tick.bid if pos.type == mt5.ORDER_TYPE_BUY else tick.ask,
+                "deviation":    20,
+                "magic":        MAGIC_NUMBER,
+                "comment":      "NSD_DYN_TP",
                 "type_time":    mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
@@ -258,11 +246,60 @@ def monitor_all_positions(sma_values: dict[str, float]) -> None:
                 )
 
 # ---------------------------------------------------------------------------
+# CLOSED-POSITION DETECTION
+# ---------------------------------------------------------------------------
+
+def _our_open_positions():
+    positions = mt5.positions_get()
+    if positions is None:
+        code, msg = mt5.last_error()
+        if code == 1:
+            return []
+        log.error(f"positions_get() failed (MT5 {code}: {msg}).")
+        return None
+    return [p for p in positions if p.magic == MAGIC_NUMBER]
+
+
+def sync_closed_positions() -> None:
+    """
+    Detects closed positions and updates balances/stop status.
+    """
+    open_positions = _our_open_positions()
+    if open_positions is None:
+        log.error("sync_closed_positions: cannot confirm open positions this pass.")
+        return
+
+    current = {p.ticket for p in open_positions}
+
+    for ticket in [t for t in known_positions if t not in current]:
+        realized = realized_pnl_for_position(ticket, MAGIC_NUMBER)
+        if realized is None:
+            log.warning(f"Ticket #{ticket} closed but MT5 history not ready yet; will retry.")
+            continue
+        record_trade_closed(realized)
+        log.info(
+            f"Ticket #{ticket} closed. Realized P&L: {realized:.2f} -> "
+            f"{'WIN' if realized > 0 else 'LOSS' if realized < 0 else 'BREAKEVEN'}."
+        )
+        known_positions.discard(ticket)
+
+    known_positions.update(current)
+
+
+def wait_for_position(symbol: str, timeout_s: float = 3.0) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        positions = mt5.positions_get(symbol=symbol)
+        if positions and any(p.magic == MAGIC_NUMBER for p in positions):
+            return
+        time.sleep(0.25)
+    log.warning(f"{symbol}: filled position not visible in MT5 after {timeout_s:.0f}s.")
+
+# ---------------------------------------------------------------------------
 # OPEN POSITION GATE — per symbol
 # ---------------------------------------------------------------------------
 
 def has_open_position(symbol: str) -> bool:
-    """Returns True if this bot has an open position for the given symbol."""
     positions = mt5.positions_get(symbol=symbol)
     if not positions:
         return False
@@ -273,22 +310,13 @@ def has_open_position(symbol: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def compute_indicators(rates, symbol: str) -> pd.DataFrame:
-    """
-    Computes all indicators on the full candle dataset.
-    Preserves ATR regime filter exactly — only regime_ok candles generate signals.
-
-    ATR regime: current ATR(14) must be below ATR_BASELINE(50) * ATR_REGIME_MULT(1.2).
-    This blocks trading during news spikes and abnormal volatility periods.
-    """
     df = pd.DataFrame(rates)
     df["time"] = pd.to_datetime(df["time"], unit="s")
 
-    # Z-Score / Bollinger Band
     df["sma"]     = df["close"].rolling(BB_PERIOD).mean()
     df["std"]     = df["close"].rolling(BB_PERIOD).std()
     df["z_score"] = (df["close"] - df["sma"]) / df["std"]
 
-    # ATR
     hl  = df["high"] - df["low"]
     hc  = (df["high"] - df["close"].shift()).abs()
     lc  = (df["low"]  - df["close"].shift()).abs()
@@ -296,13 +324,11 @@ def compute_indicators(rates, symbol: str) -> pd.DataFrame:
     df["atr"]          = df["tr"].rolling(ATR_PERIOD).mean()
     df["atr_baseline"] = df["atr"].rolling(ATR_BASELINE).mean()
 
-    # Regime filter — PRESERVED: no trade unless ATR is within normal range
     df["regime_ok"] = df["atr"] < (df["atr_baseline"] * ATR_REGIME_MULT)
 
-    # Signals — only fire when regime is OK and Z-score crosses threshold
     df["signal"] = 0
-    df.loc[df["regime_ok"] & (df["z_score"] < -BB_STD_MULT), "signal"] =  1  # BUY
-    df.loc[df["regime_ok"] & (df["z_score"] >  BB_STD_MULT), "signal"] = -1  # SELL
+    df.loc[df["regime_ok"] & (df["z_score"] < -BB_STD_MULT), "signal"] =  1
+    df.loc[df["regime_ok"] & (df["z_score"] >  BB_STD_MULT), "signal"] = -1
 
     return df
 
@@ -313,8 +339,6 @@ def compute_indicators(rates, symbol: str) -> pd.DataFrame:
 def evaluate_symbol(symbol: str) -> float:
     """
     Runs one full evaluation cycle for a single symbol.
-    Returns the current SMA value for use by the position monitor.
-    Returns 0.0 on any data failure.
     """
     global last_evaluated
 
@@ -326,17 +350,15 @@ def evaluate_symbol(symbol: str) -> float:
         return 0.0
 
     df        = compute_indicators(rates, symbol)
-    completed = df.iloc[-2]   # iloc[-1] is the still-forming candle
+    completed = df.iloc[-2]
     current_sma = float(completed["sma"]) if not pd.isna(completed["sma"]) else 0.0
 
-    # --- Duplicate candle guard (per symbol) ---
     candle_time = completed["time"]
     if last_evaluated[symbol] == candle_time:
-        return current_sma  # already processed this candle for this symbol
+        return current_sma
 
     last_evaluated[symbol] = candle_time
 
-    # --- Read signal ---
     sig        = completed["signal"]
     signal_str = "BUY" if sig == 1 else ("SELL" if sig == -1 else "HOLD")
     z          = completed["z_score"]
@@ -352,35 +374,27 @@ def evaluate_symbol(symbol: str) -> float:
     if signal_str == "HOLD":
         return current_sma
 
-    # --- Open position gate ---
     if has_open_position(symbol):
         log.info(f"{symbol}: Signal {signal_str} skipped — position already open.")
         return current_sma
 
-    # --- Daily trade count gate (checked here before calling risk engine) ---
-    state = load_daily_state()
-    trades_today = state.get("trades_today", 0)
-    if trades_today >= MAX_DAILY_TRADES:
+    stop_reason = get_stop_reason()
+    if stop_reason:
+        state = load_daily_state()
         log.warning(
-            f"{symbol}: Signal {signal_str} blocked — daily trade limit reached "
-            f"({trades_today}/{MAX_DAILY_TRADES}). No more trades today."
+            f"TRADING STOPPED | {stop_reason} | {symbol} {signal_str} skipped | "
+            f"General: {state.get('general_balance', 0.0):.2f} | "
+            f"Day: {state.get('day_balance', 0.0):.2f} | "
+            f"Overall: {state.get('overall_balance', 0.0):.2f}"
         )
         return current_sma
 
-    if state.get(CIRCUIT_BREAKER_ACTIVE_KEY):
-        log.warning(
-            f"{symbol}: Signal {signal_str} blocked — circuit breaker active."
-        )
-        return current_sma
-
-    # --- Fresh tick for entry price ---
     tick = mt5.symbol_info_tick(symbol)
     if tick is None:
         log.error(f"{symbol}: Cannot read current tick. Skipping.")
         return current_sma
     current_price = tick.ask if signal_str == "BUY" else tick.bid
 
-    # --- Risk gate ---
     log.info(f"{symbol}: Passing to Risk Engine...")
     trade_proposal = evaluate_risk(
         signal_type   = signal_str,
@@ -396,9 +410,10 @@ def evaluate_symbol(symbol: str) -> float:
         log.info(f"{symbol}: Trade REJECTED. Reason: {reason}")
         return current_sma
 
-    # --- Execution ---
     log.info(f"{symbol}: Trade APPROVED. Sending to Execution Engine...")
-    execute_order(trade_proposal, log)
+    if execute_order(trade_proposal, log):
+        wait_for_position(symbol)
+        sync_closed_positions()
 
     return current_sma
 
@@ -407,14 +422,21 @@ def evaluate_symbol(symbol: str) -> float:
 # ---------------------------------------------------------------------------
 
 def run_all_symbols() -> dict[str, float]:
-    """
-    Runs one evaluation cycle across all four symbols.
-    Returns a dict of symbol -> current SMA for the position monitor.
-    """
     sma_values: dict[str, float] = {}
 
     if not check_connection():
         return sma_values
+
+    sync_closed_positions()
+    stop_reason = get_stop_reason()
+    if stop_reason:
+        state = load_daily_state()
+        log.warning(
+            f"TRADING STOPPED | {stop_reason} | "
+            f"General: {state.get('general_balance', 0.0):.2f} | "
+            f"Day: {state.get('day_balance', 0.0):.2f} | "
+            f"Overall: {state.get('overall_balance', 0.0):.2f}"
+        )
 
     for symbol in SYMBOLS:
         try:
@@ -428,24 +450,38 @@ def run_all_symbols() -> dict[str, float]:
 
 if __name__ == "__main__":
     log.info("=" * 60)
-    log.info("NIGHTSHADE SEED ENGINE STARTING — MULTI-PAIR v3")
+    log.info("NIGHTSHADE SEED ENGINE STARTING — MULTI-PAIR v5")
     log.info(f"Pairs:  {', '.join(SYMBOLS)}")
     log.info(f"Risk:   {RISK_PCT}% per trade | RR: {RR_RATIO} | "
-             f"Max trades/day: {MAX_DAILY_TRADES}")
+             f"Daily trades: UNLIMITED | Max total open risk: {MAX_TOTAL_OPEN_RISK_PCT}%")
     log.info("=" * 60)
 
     if not startup_mt5():
         log.critical("Cannot start. Fix MT5 connection and restart.")
         raise SystemExit(1)
 
+    state = reconcile_state_from_history(MAGIC_NUMBER)
+    if state is None:
+        log.critical("Cannot reconcile state from MT5 history. Refusing to trade with uncertain limits.")
+        mt5.shutdown()
+        raise SystemExit(1)
+
+    if state.get("stop_reason"):
+        log.warning(f"TRADING STOPPED AT STARTUP | {state['stop_reason']}")
+
+    _startup_open = _our_open_positions()
+    if _startup_open is None:
+        log.critical("Cannot read open positions at startup. Refusing to trade.")
+        mt5.shutdown()
+        raise SystemExit(1)
+    known_positions.update(p.ticket for p in _startup_open)
+
     sma_values: dict[str, float] = {sym: 0.0 for sym in SYMBOLS}
 
     try:
         while True:
-            # Evaluate all four symbols on this candle
             sma_values = run_all_symbols()
 
-            # Sleep toward next candle, running position monitor every 30s
             sleep_total = seconds_until_next_candle()
             log.info(f"Next candle read in {sleep_total:.1f}s.")
 
@@ -457,6 +493,7 @@ if __name__ == "__main__":
 
                 if check_connection():
                     monitor_all_positions(sma_values)
+                    sync_closed_positions()
 
     except KeyboardInterrupt:
         log.info("Keyboard interrupt. Shutting down cleanly.")
