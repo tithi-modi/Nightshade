@@ -12,3 +12,5 @@ __pycache__/
 
 # Lock file
 nightshade.lock
+bifrost_flags.json
+DOOMSDAY

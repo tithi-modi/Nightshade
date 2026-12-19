@@ -13,6 +13,17 @@ Daily state resets automatically on a new UTC date; overall rules re-check
 live account/history values so they resume if conditions recover.
 """
 
+"""
+Nightshade Seed Engine - risk.py  v6  (Layer 3)
+
+Changes vs v5:
+  - get_open_risk_amount() and evaluate_risk() accept ignore_tickets: positions
+    in the Bifrost exit (no broker stop loss, managed by main.py) are left out of
+    the total-open-risk cap, so a regular trade can open while they are held.
+    Without this, a position with no SL made the cap fail closed and blocked
+    every new trade.
+"""
+
 import MetaTrader5 as mt5
 import calendar
 import json
@@ -281,12 +292,14 @@ def get_stop_reason() -> str | None:
     return state.get(STOP_REASON_KEY)
 
 
-def get_open_risk_amount(magic: int):
+def get_open_risk_amount(magic: int, ignore_tickets=None):
     """
     Sum of the account-currency loss at SL for every open position carrying
     this bot's magic number. Returns None if MT5 cannot report open positions
     or a position has no SL / computable risk.
+    Positions whose ticket is in ignore_tickets (Bifrost positions) are skipped.
     """
+    ignore_tickets = ignore_tickets or ()
     positions = mt5.positions_get()
     if positions is None:
         code, msg = mt5.last_error()
@@ -298,6 +311,8 @@ def get_open_risk_amount(magic: int):
     total = 0.0
     for p in positions:
         if p.magic != magic:
+            continue
+        if p.ticket in ignore_tickets:
             continue
         if not p.sl:
             log.error(f"[{p.symbol}] Open position #{p.ticket} has no SL. Cannot compute open risk.")
@@ -362,6 +377,7 @@ def evaluate_risk(
     risk_pct:      float = 1.0,
     rr_ratio:      float = 1.5,
     symbol:        str   = "EURUSD",
+    ignore_tickets = None,
 ) -> dict:
     """
     Evaluates whether a trade should be taken and computes exact parameters.
@@ -436,7 +452,7 @@ def evaluate_risk(
             f"Account equity {equity:.2f} too low."
         )
 
-    open_risk = get_open_risk_amount(MAGIC_NUMBER)
+    open_risk = get_open_risk_amount(MAGIC_NUMBER, ignore_tickets)
     if open_risk is None:
         return reject("Cannot compute open risk from MT5 positions (failing closed).")
 
