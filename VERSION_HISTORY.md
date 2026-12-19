@@ -99,3 +99,26 @@ This document tracks every version of the Nightshade Seed Engine starting from *
     - Eliminates shadowing of Python's standard library `statistics` module.
   - `pull_mt5.py`:
     - Displays active percentage-based limits in account currency, checks for account-balance mismatch against saved `initial_balance`, and reflects v7 `daily_state.json` fields.
+
+---
+
+## v8 (Edge-Case Hardening, Prop-Firm Safe Defaults, & Real-Data Backtester)
+- **Updated:** `risk.py`, `execution.py`, `main.py`, `pull_mt5.py`, `VERSION_HISTORY.md`
+- **Added:** `backtest.py`
+- **Unchanged:** `doomsday.py`, `market_snapshot.py`, `.gitignore`
+- **Changes:**
+  - `main.py`:
+    - Defaulted `BIFROST_ENABLED = False` for prop-firm safety (avoids turning `-1R` SL losses into `-3.5R` correlated losses; still toggleable to `True`).
+    - Broker emergency SL in `_bifrost_sync_orders()` now subtracts round-trip commission (`2.0 * comm`) when `BIFROST_NET_OF_FEES` is `True`.
+    - Safely handles `StateCorruptError` inside Bifrost threshold helpers.
+  - `risk.py`:
+    - Raised `MIN_SL_PIPS` from `1.0` to `4.0` to prevent oversized lots, extreme margin usage at 1:30 leverage, and heavy commission drag.
+    - Added `MAX_MARGIN_USAGE_PCT = 50.0` safety cap using `mt5.order_calc_margin()` (with a conservative fallback estimate).
+    - Fails closed (`StateCorruptError`) if `daily_state.json` exists but is corrupt/unreadable instead of silently resetting `initial_balance` and clearing `Reason LL`.
+    - Updated default `OVERALL_LOSS_STOP_PCT = -7.0` (`MIN_GENERAL_BALANCE_PCT = 93.0`) to avoid premature `-5%` halts on SL-only prop challenges (documented values for FundedNext Lite, The5ers, and FundingPips).
+  - `execution.py`:
+    - Explicitly handles `TRADE_RETCODE_DONE_PARTIAL` on initial send and retry (logs filled volume, calls `record_trade_opened()`, returns `True`).
+  - `pull_mt5.py`:
+    - Checks `daily_state.json` staleness against broker server date (`get_broker_now()`) instead of UTC, and displays `MIN_SL_PIPS` / `MAX_MARGIN_USAGE_PCT`.
+  - `backtest.py` (new):
+    - Standalone real-data M15 backtester supporting MT5 CSV exports (`--csv`) or direct MT5 history pulls (`--mt5`), reporting win rate, net Profit Factor, expectancy in `R`, commission drag %, max drawdown %, and worst losing streak.

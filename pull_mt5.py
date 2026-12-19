@@ -1,5 +1,5 @@
 """
-Nightshade Seed Engine - pull_mt5.py  v7
+Nightshade Seed Engine - pull_mt5.py  v8
 Standalone diagnostic. Run before starting main.py each session.
 Checks all four trading pairs, percentage-based stop limits, and account alignment.
 
@@ -16,11 +16,14 @@ import datetime
 
 from risk import (
     compute_thresholds,
+    get_broker_now,
     DAY_LOSS_STOP_PCT,
     DAY_PROFIT_STOP_PCT,
     OVERALL_LOSS_STOP_PCT,
     OVERALL_PROFIT_STOP_PCT,
     MIN_GENERAL_BALANCE_PCT,
+    MIN_SL_PIPS,
+    MAX_MARGIN_USAGE_PCT,
     EQUITY_GUARD_ENABLED,
     EQUITY_GUARD_LOSS_PCT,
 )
@@ -227,7 +230,7 @@ if os.path.exists(STATE_FILE):
                     f"from saved initial_balance ({ref_balance:.2f}). "
                     f"If you switched accounts, delete daily_state.json before starting."
                 )
-        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        today = get_broker_now(SYMBOLS).strftime("%Y-%m-%d")
         stale = state.get("date") != today
         print(f"  Date:            {state.get('date')} {'(STALE - resets on first cycle)' if stale else '(TODAY)'}")
         print(f"  Initial balance: {saved_init}")
@@ -250,6 +253,7 @@ print(f"    Day profit stop (P):    +{DAY_PROFIT_STOP_PCT}% (+{t['day_profit_sto
 print(f"    Overall loss stop (LL): {OVERALL_LOSS_STOP_PCT}% ({t['overall_loss_stop']:.2f})")
 print(f"    Min general bal (LL):   {MIN_GENERAL_BALANCE_PCT}% ({t['min_general_balance']:.2f})")
 print(f"    Overall profit (PP):    +{OVERALL_PROFIT_STOP_PCT}% (+{t['overall_profit_stop']:.2f})")
+print(f"    Min SL / Max margin:    {MIN_SL_PIPS:.1f} pips / {MAX_MARGIN_USAGE_PCT}% equity")
 print(f"    Equity guard enabled:   {EQUITY_GUARD_ENABLED} ({EQUITY_GUARD_LOSS_PCT}% -> {t['equity_guard_floor']:.2f})")
 
 # ---------------------------------------------------------------------------

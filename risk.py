@@ -43,6 +43,22 @@ Changes vs v6:
     loud repeated warning while active.
 """
 
+"""
+Nightshade Seed Engine - risk.py  v8  (Layer 3)
+
+Changes vs v7:
+  - Raised minimum SL distance from 1.0 pip to MIN_SL_PIPS = 4.0 to prevent
+    oversized lots, extreme margin usage at 1:30 prop-firm leverage, and heavy
+    commission drag on tight stops.
+  - Added MAX_MARGIN_USAGE_PCT = 50.0 safety cap using mt5.order_calc_margin()
+    (when supported) so an order cannot exceed safe leverage margin limits.
+  - Fail closed on corrupt/unreadable daily_state.json instead of silently
+    resetting initial_balance and forgetting active Reason LL losses.
+  - Matched default OVERALL_LOSS_STOP_PCT to -7.0% (MIN_GENERAL_BALANCE_PCT = 93.0%)
+    for prop-firm SL-only challenges (e.g. FundedNext Lite 8% max DD; use -9.0%
+    for The5ers 10% max DD, -11.0% for FundingPips 12% max DD).
+"""
+
 import MetaTrader5 as mt5
 import calendar
 import json
@@ -65,11 +81,17 @@ MAGIC_NUMBER             = 20260818  # must match main.py / execution.py
 INITIAL_BALANCE          = None
 
 # Balance & P&L stop thresholds (% of initial balance, realized P&L only)
+# Match OVERALL_LOSS_STOP_PCT to firm max DD minus 1% buffer:
+#   FundedNext Lite (8% max): -7.0 / 93.0 | The5ers (10% max): -9.0 / 91.0 | FundingPips (12% max): -11.0 / 89.0
 DAY_LOSS_STOP_PCT        = -2.5      # Reason L:  stop if day_balance < -2.5% of initial_balance
-OVERALL_LOSS_STOP_PCT    = -5.0      # Reason LL: stop if overall_balance <= -5.0% of initial_balance
-MIN_GENERAL_BALANCE_PCT  = 95.0      # Reason LL: stop if general_balance < 95.0% of initial_balance
+OVERALL_LOSS_STOP_PCT    = -7.0      # Reason LL: stop if overall_balance <= -7.0% of initial_balance
+MIN_GENERAL_BALANCE_PCT  = 93.0      # Reason LL: stop if general_balance < 93.0% of initial_balance
 DAY_PROFIT_STOP_PCT      = 2.0       # Reason P:  stop if day_balance >= +2.0% of initial_balance
 OVERALL_PROFIT_STOP_PCT  = 10.0      # Reason PP: stop if overall_balance >= +10.0% of initial_balance
+
+# Sizing & margin safety guards
+MIN_SL_PIPS              = 4.0       # avoids oversized lots, margin spikes & heavy commission drag
+MAX_MARGIN_USAGE_PCT     = 50.0      # reject order if required margin > this % of equity (None disables)
 
 # Optional equity guard (blocks NEW regular trades only; never closes open/Bifrost trades)
 EQUITY_GUARD_ENABLED     = False
@@ -132,20 +154,37 @@ def _default_state(today: str) -> dict:
     }
 
 
+class StateCorruptError(RuntimeError):
+    """Raised when daily_state.json exists but cannot be parsed or read."""
+
+
 def _read_raw_state() -> dict | None:
+    """
+    Returns parsed state dict if STATE_FILE exists and is valid JSON dict,
+    None if STATE_FILE does not exist yet (fresh first run).
+    Raises StateCorruptError if STATE_FILE exists but is unreadable or corrupt.
+    """
     if not os.path.exists(STATE_FILE):
         return None
     try:
         with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError, TypeError, ValueError):
-        return None
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("root JSON value is not an object")
+        return data
+    except (json.JSONDecodeError, OSError, TypeError, ValueError) as e:
+        log.critical(
+            f"CORRUPT STATE FILE ({STATE_FILE}): {e}. "
+            f"Failing closed to avoid resetting initial_balance or Reason LL!"
+        )
+        raise StateCorruptError(f"daily_state.json is corrupt or unreadable: {e}") from e
 
 
 def load_daily_state() -> dict:
     """
     Loads daily state from disk. Resets daily counters on a new broker date,
     while preserving persistent fields (initial_balance, ll_active, ll_baseline_overall).
+    Raises StateCorruptError if the existing state file is corrupt.
     """
     today = _today_str()
     existing = _read_raw_state()
@@ -210,7 +249,11 @@ def clear_ll_stop(reset_baseline: bool = True) -> bool:
     initial_balance to current general_balance so the bot does not immediately
     re-trigger Reason LL on old history.
     """
-    state = _read_raw_state()
+    try:
+        state = _read_raw_state()
+    except StateCorruptError as e:
+        print(f"ERROR: {e}. Inspect or repair {STATE_FILE} manually.")
+        return False
     if state is None:
         print("No daily_state.json found. Nothing to clear.")
         return False
@@ -408,13 +451,16 @@ def refresh_stop_status(log_changes: bool = True) -> dict | None:
     """
     Refreshes general_balance, day_balance, and overall_balance from MT5,
     updates stop_reason in daily_state.json, and logs when a stop triggers
-    or clears.
+    or clears. Fails closed (returns None) if daily_state.json is corrupt.
     """
     metrics = _compute_balances_from_mt5(MAGIC_NUMBER)
     if metrics is None:
         return None
 
-    state = load_daily_state()
+    try:
+        state = load_daily_state()
+    except StateCorruptError:
+        return None
     if state.get("initial_balance") is None:
         state["initial_balance"] = (
             float(INITIAL_BALANCE) if INITIAL_BALANCE is not None else metrics["general_balance"]
@@ -463,9 +509,18 @@ def refresh_stop_status(log_changes: bool = True) -> dict | None:
 def get_stop_reason() -> str | None:
     """
     Returns the active stop reason string if trading must stop, or None if allowed.
+    Fails closed if daily_state.json is corrupt or MT5 history cannot be read.
     """
-    state = refresh_stop_status(log_changes=True)
+    try:
+        state = refresh_stop_status(log_changes=True)
+    except StateCorruptError as e:
+        return f"Stop guard check failed: {e} (failing closed)"
     if state is None:
+        if os.path.exists(STATE_FILE):
+            try:
+                _read_raw_state()
+            except StateCorruptError as e:
+                return f"Stop guard check failed: {e} (failing closed)"
         return "Stop guard check failed: unable to read MT5 account/history (failing closed)"
     return state.get(STOP_REASON_KEY)
 
@@ -477,7 +532,10 @@ def get_equity_guard_reason() -> str | None:
     """
     if not EQUITY_GUARD_ENABLED:
         return None
-    initial = get_initial_balance()
+    try:
+        initial = get_initial_balance()
+    except StateCorruptError as e:
+        return f"Equity guard check failed: {e} (failing closed)"
     account = mt5.account_info()
     if initial is None or account is None:
         return "Equity guard check failed: unable to read account info"
@@ -631,10 +689,10 @@ def evaluate_risk(
 
     sl_pips = sl_distance / (point * 10)
 
-    if sl_pips < 1.0:
+    if sl_pips < MIN_SL_PIPS:
         return reject(
-            f"SL distance {sl_pips:.2f} pips too small. "
-            f"Spread would consume the stop."
+            f"SL distance {sl_pips:.2f} pips < minimum {MIN_SL_PIPS:.1f} pips. "
+            f"Tight stops inflate lot size, margin, and commission drag."
         )
 
     risk_amount       = equity * (risk_pct / 100.0)
@@ -654,6 +712,23 @@ def evaluate_risk(
             f"Computed lot {lot_size} < broker minimum {sym.volume_min}. "
             f"Account equity {equity:.2f} too low."
         )
+
+    if MAX_MARGIN_USAGE_PCT is not None and equity > 0:
+        order_type = mt5.ORDER_TYPE_BUY if signal_type == "BUY" else mt5.ORDER_TYPE_SELL
+        req_margin = None
+        if hasattr(mt5, "order_calc_margin"):
+            req_margin = mt5.order_calc_margin(order_type, symbol, lot_size, current_price)
+        if req_margin is None and getattr(account, "leverage", 0) > 0:
+            # Conservative fallback estimate when broker does not return margin
+            contract_size = float(getattr(sym, "trade_contract_size", 100000.0) or 100000.0)
+            req_margin = (lot_size * contract_size) / float(account.leverage)
+        if req_margin is not None:
+            max_margin = equity * (MAX_MARGIN_USAGE_PCT / 100.0)
+            if req_margin > max_margin:
+                return reject(
+                    f"Required margin {req_margin:.2f} > max {max_margin:.2f} "
+                    f"({MAX_MARGIN_USAGE_PCT}% of equity at 1:{account.leverage})."
+                )
 
     open_risk = get_open_risk_amount(MAGIC_NUMBER, ignore_tickets)
     if open_risk is None:

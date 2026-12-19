@@ -20,6 +20,15 @@ Changes vs v3:
     a double entry.
 """
 
+"""
+Nightshade Seed Engine - execution.py  v8  (Layer 4)
+
+Changes vs v7:
+  - Explicitly handle TRADE_RETCODE_DONE_PARTIAL on initial send and retry:
+    log filled volume, call record_trade_opened(), and return True so live
+    partial fills are tracked properly instead of treated as failures.
+"""
+
 import MetaTrader5 as mt5
 import time
 import logging
@@ -80,7 +89,7 @@ def _build_request(trade_proposal: dict, filling_mode: int) -> dict | None:
         "tp":           trade_proposal["tp_price"],
         "deviation":    MAX_DEVIATION,
         "magic":        MAGIC_NUMBER,
-        "comment":      "NSD_SEED_v7",
+        "comment":      "NSD_SEED_v8",
         "type_time":    mt5.ORDER_TIME_GTC,
         "type_filling": filling_mode,
     }
@@ -144,10 +153,22 @@ def execute_order(
         )
         return False
 
+    done_partial = getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", None)
+
     if result.retcode == mt5.TRADE_RETCODE_DONE:
         log.info(
             f"[{symbol}] ORDER FILLED | Ticket: #{result.order} | "
             f"{trade_proposal['signal']} {trade_proposal['lot_size']} lots | "
+            f"Fill: {result.price:.5f}"
+        )
+        record_trade_opened()
+        return True
+
+    if done_partial is not None and result.retcode == done_partial:
+        filled_vol = getattr(result, "volume", trade_proposal["lot_size"])
+        log.warning(
+            f"[{symbol}] ORDER PARTIALLY FILLED | Ticket: #{result.order} | "
+            f"{trade_proposal['signal']} {filled_vol}/{trade_proposal['lot_size']} lots | "
             f"Fill: {result.price:.5f}"
         )
         record_trade_opened()
@@ -194,6 +215,16 @@ def execute_order(
             log.info(
                 f"[{symbol}] ORDER FILLED (retry) | Ticket: #{retry_result.order} | "
                 f"{trade_proposal['signal']} {trade_proposal['lot_size']} lots | "
+                f"Fill: {retry_result.price:.5f}"
+            )
+            record_trade_opened()
+            return True
+
+        if done_partial is not None and retry_result.retcode == done_partial:
+            filled_vol = getattr(retry_result, "volume", trade_proposal["lot_size"])
+            log.warning(
+                f"[{symbol}] ORDER PARTIALLY FILLED (retry) | Ticket: #{retry_result.order} | "
+                f"{trade_proposal['signal']} {filled_vol}/{trade_proposal['lot_size']} lots | "
                 f"Fill: {retry_result.price:.5f}"
             )
             record_trade_opened()

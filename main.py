@@ -40,6 +40,19 @@ Changes vs v6:
     `--clear-ll` CLI flag to reset it manually.
 """
 
+"""
+Nightshade Seed Engine - main.py  v8
+
+Changes vs v7:
+  - Defaulted BIFROST_ENABLED = False for prop-firm safety (avoids turning
+    -1R stop-loss trades into -3.5R correlated losses; toggle True only for
+    personal accounts if desired).
+  - Broker emergency SL in _bifrost_sync_orders() now subtracts round-trip
+    commission when BIFROST_NET_OF_FEES is True, so closed loss matches
+    BIFROST_DISASTER_STOP_PCT more closely.
+  - Fails closed if daily_state.json is corrupt when checking initial balance.
+"""
+
 import MetaTrader5 as mt5
 import pandas as pd
 import numpy as np
@@ -64,6 +77,7 @@ from risk import (
     get_broker_now,
     clear_ll_stop,
     compute_thresholds,
+    StateCorruptError,
     MAX_TOTAL_OPEN_RISK_PCT,
 )
 from execution import execute_order
@@ -96,7 +110,7 @@ LOG_FILE             = os.path.join(LOG_DIR, "nightshade.log")
 MAGIC_NUMBER         = 20260818 # identifies this bot's orders in MT5 history
 
 # --- Bifrost exit strategy ---------------------------------------------------
-BIFROST_ENABLED           = True   # False disables arming new Bifrost positions
+BIFROST_ENABLED           = False  # False recommended for prop firms (plain 1% SL); True enables Bifrost
 BIFROST_TRIGGER_PCT       = -0.75  # % of initial balance (-0.75% = -$75 on 10K, -$37.50 on 5K)
 BIFROST_EXIT_PNL          = 0.0    # a Bifrost position is closed as soon as its P&L is back at/above this
 BIFROST_NET_OF_FEES       = True   # True: the exit P&L includes round-trip commission (true breakeven)
@@ -482,7 +496,10 @@ def _bifrost_exit_pnl(pos, comm):
 
 
 def _bifrost_trigger_amount() -> float | None:
-    bal = get_initial_balance()
+    try:
+        bal = get_initial_balance()
+    except StateCorruptError:
+        return None
     if bal is None:
         return None
     return round(bal * (BIFROST_TRIGGER_PCT / 100.0), 2)
@@ -491,7 +508,10 @@ def _bifrost_trigger_amount() -> float | None:
 def _bifrost_floor_amount() -> float | None:
     if BIFROST_DISASTER_STOP_PCT is None:
         return None
-    bal = get_initial_balance()
+    try:
+        bal = get_initial_balance()
+    except StateCorruptError:
+        return None
     if bal is None:
         return None
     return round(bal * (BIFROST_DISASTER_STOP_PCT / 100.0), 2)
@@ -512,7 +532,8 @@ def _bifrost_sync_orders(pos, sym_info, comm) -> None:
     # --- stop loss: none, unless the emergency floor is enabled ---
     new_sl = 0.0
     if floor_amt is not None:
-        sl_price = _price_for_profit(pos, sym_info, floor_amt - pos.swap)
+        comm_offset = (2.0 * comm) if (BIFROST_NET_OF_FEES and comm is not None) else 0.0
+        sl_price = _price_for_profit(pos, sym_info, floor_amt - pos.swap - comm_offset)
         valid = sl_price is not None and (
             sl_price < tick.bid - min_dist if is_buy else sl_price > tick.ask + min_dist)
         new_sl = sl_price if valid else pos.sl
@@ -906,7 +927,7 @@ if __name__ == "__main__":
         raise SystemExit(0 if clear_ll_stop() else 1)
 
     log.info("=" * 60)
-    log.info("NIGHTSHADE SEED ENGINE STARTING — MULTI-PAIR v7")
+    log.info("NIGHTSHADE SEED ENGINE STARTING — MULTI-PAIR v8")
     log.info(f"Pairs:  {', '.join(SYMBOLS)}")
     log.info(f"Risk:   {RISK_PCT}% per trade | RR: {RR_RATIO} | Max spread: {MAX_SPREAD_PIPS} pips | "
              f"Max total open risk: {MAX_TOTAL_OPEN_RISK_PCT}%")
