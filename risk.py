@@ -24,10 +24,30 @@ Changes vs v5:
     every new trade.
 """
 
+"""
+Nightshade Seed Engine - risk.py  v7  (Layer 3)
+
+Changes vs v6:
+  - Percentage-based money thresholds: all dollar stop rules (daily loss/profit,
+    overall loss/profit, minimum general balance) are now percentages of the
+    account's starting balance, read once on first run and persisted in
+    daily_state.json so the bot works on $2.5K, $5K, or $10K accounts.
+  - Default daily loss stop set to -2.5% (safely inside 4%-5% firm daily limits).
+  - Broker server time used for day boundaries instead of 00:00 UTC, preventing
+    evening deals from leaking across days.
+  - Optional equity guard switch (EQUITY_GUARD_ENABLED, default False) that
+    blocks new regular trades when equity drops past EQUITY_GUARD_LOSS_PCT,
+    without closing any open positions (including Bifrost).
+  - Permanent overall-loss stop (Reason LL) persists until cleared manually via
+    `python3 risk.py --clear-ll` (or `python main.py --clear-ll`) and logs a
+    loud repeated warning while active.
+"""
+
 import MetaTrader5 as mt5
 import calendar
 import json
 import os
+import sys
 import datetime
 import logging
 
@@ -37,18 +57,27 @@ log = logging.getLogger("nightshade")
 # CONFIGURATION
 # ---------------------------------------------------------------------------
 
+SYMBOLS                  = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]
 MAX_TOTAL_OPEN_RISK_PCT  = 1.0       # cap on total open risk (open + new trade) as % of equity
 MAGIC_NUMBER             = 20260818  # must match main.py / execution.py
 
-# Balance & P&L stop thresholds
-DAY_LOSS_STOP_LT         = -400.0    # Reason L:  stop if day_balance < -400
-OVERALL_LOSS_STOP_LE     = -500.0    # Reason LL: stop if overall_balance <= -500
-MIN_GENERAL_BALANCE      = 9500.0    # Reason LL: stop if general_balance < 9500 (5% loss on 10k)
-DAY_PROFIT_STOP_GE       = 200.0     # Reason P:  stop if day_balance >= 200
-OVERALL_PROFIT_STOP_GE   = 1000.0    # Reason PP: stop if overall_balance >= 1000
+# Starting balance: None = auto-detect from MT5 on first run and persist in daily_state.json
+INITIAL_BALANCE          = None
+
+# Balance & P&L stop thresholds (% of initial balance, realized P&L only)
+DAY_LOSS_STOP_PCT        = -2.5      # Reason L:  stop if day_balance < -2.5% of initial_balance
+OVERALL_LOSS_STOP_PCT    = -5.0      # Reason LL: stop if overall_balance <= -5.0% of initial_balance
+MIN_GENERAL_BALANCE_PCT  = 95.0      # Reason LL: stop if general_balance < 95.0% of initial_balance
+DAY_PROFIT_STOP_PCT      = 2.0       # Reason P:  stop if day_balance >= +2.0% of initial_balance
+OVERALL_PROFIT_STOP_PCT  = 10.0      # Reason PP: stop if overall_balance >= +10.0% of initial_balance
+
+# Optional equity guard (blocks NEW regular trades only; never closes open/Bifrost trades)
+EQUITY_GUARD_ENABLED     = False
+EQUITY_GUARD_LOSS_PCT    = -2.5      # block new regular trades if equity <= initial_balance * (1 + pct/100)
 
 STOP_REASON_KEY          = "stop_reason"
-STATE_FILE               = "daily_state.json"
+BASE_DIR                 = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE               = os.path.join(BASE_DIR, "daily_state.json")
 
 # Maximum SL distance in price terms per symbol.
 MAX_SL_DISTANCE = {
@@ -60,44 +89,84 @@ MAX_SL_DISTANCE = {
 DEFAULT_MAX_SL_DISTANCE = 0.012
 
 # ---------------------------------------------------------------------------
-# DAILY STATE
+# BROKER SERVER TIME & DAILY STATE
 # ---------------------------------------------------------------------------
 
+def get_broker_now(symbols=None) -> datetime.datetime:
+    """
+    Returns naive datetime in broker server time using the latest tick timestamp
+    from MT5. Falls back to UTC if no tick is available.
+    MT5 encodes broker server wall-clock time as a Unix timestamp, so converting
+    with UTC timezone preserves the exact broker server date/time.
+    """
+    latest_ts = 0
+    for sym in (symbols or SYMBOLS):
+        try:
+            tick = mt5.symbol_info_tick(sym)
+            if tick is not None and getattr(tick, "time", 0) > latest_ts:
+                latest_ts = int(tick.time)
+        except Exception:
+            pass
+
+    if latest_ts > 0:
+        return datetime.datetime.fromtimestamp(latest_ts, tz=datetime.timezone.utc).replace(tzinfo=None)
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def _today_str() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    return get_broker_now().strftime("%Y-%m-%d")
 
 
 def _default_state(today: str) -> dict:
     return {
-        "date":           today,
-        "start_equity":   None,
-        "trades_today":   0,
-        "day_balance":    0.0,
-        "overall_balance": 0.0,
-        "general_balance": 0.0,
-        STOP_REASON_KEY:  None,
+        "date":                 today,
+        "initial_balance":      INITIAL_BALANCE,
+        "start_equity":         None,
+        "trades_today":         0,
+        "day_balance":          0.0,
+        "overall_balance":      0.0,
+        "general_balance":      0.0,
+        "ll_active":            False,
+        "ll_baseline_overall":  0.0,
+        STOP_REASON_KEY:        None,
     }
+
+
+def _read_raw_state() -> dict | None:
+    if not os.path.exists(STATE_FILE):
+        return None
+    try:
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
+        return None
 
 
 def load_daily_state() -> dict:
     """
-    Loads daily state from disk. Resets automatically on a new UTC date.
+    Loads daily state from disk. Resets daily counters on a new broker date,
+    while preserving persistent fields (initial_balance, ll_active, ll_baseline_overall).
     """
     today = _today_str()
+    existing = _read_raw_state()
 
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                state = json.load(f)
-            if state.get("date") == today:
-                defaults = _default_state(today)
-                for k, v in defaults.items():
-                    state.setdefault(k, v)
-                return state
-        except (json.JSONDecodeError, KeyError, TypeError):
-            pass
+    if existing and existing.get("date") == today:
+        defaults = _default_state(today)
+        for k, v in defaults.items():
+            existing.setdefault(k, v)
+        return existing
 
     state = _default_state(today)
+    if existing:
+        if existing.get("initial_balance") is not None:
+            state["initial_balance"] = existing["initial_balance"]
+        if existing.get("ll_active"):
+            state["ll_active"] = True
+        if existing.get("ll_baseline_overall") is not None:
+            state["ll_baseline_overall"] = existing["ll_baseline_overall"]
+        if state["ll_active"] and existing.get(STOP_REASON_KEY):
+            state[STOP_REASON_KEY] = existing[STOP_REASON_KEY]
+
     _save_daily_state(state)
     return state
 
@@ -108,6 +177,64 @@ def _save_daily_state(state: dict) -> None:
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
     os.replace(tmp, STATE_FILE)
+
+
+def get_initial_balance() -> float | None:
+    """
+    Returns the persisted starting balance, initializing it from MT5 on first run
+    if not yet set.
+    """
+    state = load_daily_state()
+    if state.get("initial_balance") is not None:
+        return float(state["initial_balance"])
+
+    if INITIAL_BALANCE is not None:
+        state["initial_balance"] = float(INITIAL_BALANCE)
+        _save_daily_state(state)
+        return float(INITIAL_BALANCE)
+
+    account = mt5.account_info()
+    if account is None:
+        return None
+    bal = round(float(account.balance), 2)
+    state["initial_balance"] = bal
+    _save_daily_state(state)
+    log.info(f"Initial starting balance recorded: {bal:.2f} {account.currency}")
+    return bal
+
+
+def clear_ll_stop(reset_baseline: bool = True) -> bool:
+    """
+    Manually clears the permanent Reason LL overall-loss stop in daily_state.json.
+    When reset_baseline is True, records the current overall_balance and sets
+    initial_balance to current general_balance so the bot does not immediately
+    re-trigger Reason LL on old history.
+    """
+    state = _read_raw_state()
+    if state is None:
+        print("No daily_state.json found. Nothing to clear.")
+        return False
+
+    was_active = bool(state.get("ll_active")) or (
+        isinstance(state.get(STOP_REASON_KEY), str) and "Reason LL" in state.get(STOP_REASON_KEY, "")
+    )
+    state["ll_active"] = False
+    if reset_baseline:
+        state["ll_baseline_overall"] = float(state.get("overall_balance", 0.0))
+        if state.get("general_balance", 0.0) > 0:
+            state["initial_balance"] = float(state["general_balance"])
+    if isinstance(state.get(STOP_REASON_KEY), str) and "Reason LL" in state.get(STOP_REASON_KEY, ""):
+        state[STOP_REASON_KEY] = None
+
+    _save_daily_state(state)
+    if was_active:
+        print(
+            f"Reason LL cleared. New baseline initial_balance={state.get('initial_balance')} | "
+            f"ll_baseline_overall={state.get('ll_baseline_overall', 0.0):.2f}"
+        )
+    else:
+        print("Reason LL was not active; baseline refreshed.")
+    return True
 
 
 def record_trade_opened() -> None:
@@ -121,7 +248,7 @@ def record_trade_opened() -> None:
     _save_daily_state(state)
 
 
-def record_trade_closed(realized_profit: float) -> dict:
+def record_trade_closed(realized_profit: float) -> dict | None:
     """
     Updates balances and evaluates stop rules after a trade closes.
     """
@@ -170,7 +297,7 @@ def _compute_balances_from_mt5(magic: int):
     """
     Computes:
       - general_balance: current account.balance
-      - day_balance:     today's total realized P&L (UTC) for magic deals
+      - day_balance:     today's total realized P&L (broker server date) for magic deals
       - overall_balance: cumulative realized P&L across history for magic deals
       - entries_today:   number of entry deals today for magic
     Returns None if MT5 account or history cannot be read.
@@ -181,12 +308,12 @@ def _compute_balances_from_mt5(magic: int):
         return None
 
     general_balance = float(account.balance)
-    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-    today_start = datetime.datetime.combine(now_utc.date(), datetime.time.min)
+    broker_now = get_broker_now()
+    today_start = datetime.datetime.combine(broker_now.date(), datetime.time.min)
 
-    # Fetch overall history from epoch/2000-01-01 to +1 day buffer
+    # Fetch overall history from 2000-01-01 to +2 days buffer (handles server TZ offsets)
     hist_start = datetime.datetime(2000, 1, 1, 0, 0, 0)
-    hist_end = now_utc + datetime.timedelta(days=1)
+    hist_end = broker_now + datetime.timedelta(days=2)
 
     all_deals = mt5.history_deals_get(hist_start, hist_end)
     if all_deals is None:
@@ -200,8 +327,7 @@ def _compute_balances_from_mt5(magic: int):
     ours_all = [d for d in all_deals if d.magic == magic]
     overall_balance = sum(_deal_net_pnl(d) for d in ours_all)
 
-    # today_start is a naive UTC datetime: convert with timegm (UTC). .timestamp()
-    # would wrongly treat it as the computer's local time.
+    # today_start is in broker server time; convert with timegm to match deal.time
     today_ts = calendar.timegm(today_start.timetuple())
     ours_today = [d for d in ours_all if float(getattr(d, "time", 0.0)) >= today_ts]
     day_balance = sum(_deal_net_pnl(d) for d in ours_today)
@@ -215,25 +341,65 @@ def _compute_balances_from_mt5(magic: int):
     }
 
 
-def evaluate_stop_reason(general_balance: float, day_balance: float, overall_balance: float) -> str | None:
+def compute_thresholds(initial_balance: float) -> dict:
+    """Computes dollar stop thresholds from percentage configuration."""
+    return {
+        "day_loss_stop":       round(initial_balance * (DAY_LOSS_STOP_PCT / 100.0), 2),
+        "overall_loss_stop":   round(initial_balance * (OVERALL_LOSS_STOP_PCT / 100.0), 2),
+        "min_general_balance": round(initial_balance * (MIN_GENERAL_BALANCE_PCT / 100.0), 2),
+        "day_profit_stop":     round(initial_balance * (DAY_PROFIT_STOP_PCT / 100.0), 2),
+        "overall_profit_stop": round(initial_balance * (OVERALL_PROFIT_STOP_PCT / 100.0), 2),
+        "equity_guard_floor":  round(initial_balance * (1.0 + EQUITY_GUARD_LOSS_PCT / 100.0), 2),
+    }
+
+
+def evaluate_stop_reason(
+    general_balance: float,
+    day_balance: float,
+    overall_balance: float,
+    initial_balance: float,
+    ll_active: bool = False,
+    ll_baseline_overall: float = 0.0,
+) -> str | None:
     """
     Evaluates the four stop rules in priority order and returns the matching
     reason string, or None if trading should continue.
+    Reason LL is sticky once triggered until manually cleared.
     """
-    if day_balance < DAY_LOSS_STOP_LT:
-        return f"Reason L: day_balance ({day_balance:.2f}) < {DAY_LOSS_STOP_LT:.2f}"
+    t = compute_thresholds(initial_balance)
+    effective_overall = overall_balance - ll_baseline_overall
 
-    if overall_balance <= OVERALL_LOSS_STOP_LE or general_balance < MIN_GENERAL_BALANCE:
+    if ll_active:
         return (
-            f"Reason LL: overall_balance ({overall_balance:.2f}) <= {OVERALL_LOSS_STOP_LE:.2f} "
-            f"or general_balance ({general_balance:.2f}) < {MIN_GENERAL_BALANCE:.2f}"
+            f"Reason LL (PERMANENT STOP - clear with 'python3 risk.py --clear-ll'): "
+            f"overall_delta ({effective_overall:.2f}) <= {t['overall_loss_stop']:.2f} "
+            f"or general_balance ({general_balance:.2f}) < {t['min_general_balance']:.2f}"
         )
 
-    if day_balance >= DAY_PROFIT_STOP_GE:
-        return f"Reason P: day_balance ({day_balance:.2f}) >= {DAY_PROFIT_STOP_GE:.2f}"
+    if effective_overall <= t["overall_loss_stop"] or general_balance < t["min_general_balance"]:
+        return (
+            f"Reason LL (PERMANENT STOP - clear with 'python3 risk.py --clear-ll'): "
+            f"overall_delta ({effective_overall:.2f}) <= {t['overall_loss_stop']:.2f} ({OVERALL_LOSS_STOP_PCT}%) "
+            f"or general_balance ({general_balance:.2f}) < {t['min_general_balance']:.2f} ({MIN_GENERAL_BALANCE_PCT}%)"
+        )
 
-    if overall_balance >= OVERALL_PROFIT_STOP_GE:
-        return f"Reason PP: overall_balance ({overall_balance:.2f}) >= {OVERALL_PROFIT_STOP_GE:.2f}"
+    if day_balance < t["day_loss_stop"]:
+        return (
+            f"Reason L: day_balance ({day_balance:.2f}) < "
+            f"{t['day_loss_stop']:.2f} ({DAY_LOSS_STOP_PCT}%)"
+        )
+
+    if day_balance >= t["day_profit_stop"]:
+        return (
+            f"Reason P: day_balance ({day_balance:.2f}) >= "
+            f"{t['day_profit_stop']:.2f} (+{DAY_PROFIT_STOP_PCT}%)"
+        )
+
+    if effective_overall >= t["overall_profit_stop"]:
+        return (
+            f"Reason PP: overall_delta ({effective_overall:.2f}) >= "
+            f"{t['overall_profit_stop']:.2f} (+{OVERALL_PROFIT_STOP_PCT}%)"
+        )
 
     return None
 
@@ -249,6 +415,12 @@ def refresh_stop_status(log_changes: bool = True) -> dict | None:
         return None
 
     state = load_daily_state()
+    if state.get("initial_balance") is None:
+        state["initial_balance"] = (
+            float(INITIAL_BALANCE) if INITIAL_BALANCE is not None else metrics["general_balance"]
+        )
+        log.info(f"Initial starting balance recorded: {state['initial_balance']:.2f}")
+
     prev_reason = state.get(STOP_REASON_KEY)
 
     state["general_balance"] = metrics["general_balance"]
@@ -257,10 +429,16 @@ def refresh_stop_status(log_changes: bool = True) -> dict | None:
     state["trades_today"]    = metrics["entries_today"]
 
     reason = evaluate_stop_reason(
-        general_balance = state["general_balance"],
-        day_balance     = state["day_balance"],
-        overall_balance = state["overall_balance"],
+        general_balance     = state["general_balance"],
+        day_balance         = state["day_balance"],
+        overall_balance     = state["overall_balance"],
+        initial_balance     = float(state["initial_balance"]),
+        ll_active           = bool(state.get("ll_active", False)),
+        ll_baseline_overall = float(state.get("ll_baseline_overall", 0.0)),
     )
+    if reason and "Reason LL" in reason:
+        state["ll_active"] = True
+
     state[STOP_REASON_KEY] = reason
     _save_daily_state(state)
 
@@ -290,6 +468,26 @@ def get_stop_reason() -> str | None:
     if state is None:
         return "Stop guard check failed: unable to read MT5 account/history (failing closed)"
     return state.get(STOP_REASON_KEY)
+
+
+def get_equity_guard_reason() -> str | None:
+    """
+    Optional switch (EQUITY_GUARD_ENABLED): blocks new regular trades if floating
+    equity drops past EQUITY_GUARD_LOSS_PCT of initial_balance. Never closes trades.
+    """
+    if not EQUITY_GUARD_ENABLED:
+        return None
+    initial = get_initial_balance()
+    account = mt5.account_info()
+    if initial is None or account is None:
+        return "Equity guard check failed: unable to read account info"
+    floor = initial * (1.0 + EQUITY_GUARD_LOSS_PCT / 100.0)
+    if account.equity <= floor:
+        return (
+            f"Equity guard: equity ({account.equity:.2f}) <= {floor:.2f} "
+            f"({EQUITY_GUARD_LOSS_PCT}% of {initial:.2f}) — new regular trades blocked"
+        )
+    return None
 
 
 def get_open_risk_amount(magic: int, ignore_tickets=None):
@@ -336,7 +534,8 @@ def reconcile_state_from_history(magic: int):
         return None
 
     log.info(
-        f"State reconciled | General: {state['general_balance']:.2f} | "
+        f"State reconciled | Initial: {state.get('initial_balance')} | "
+        f"General: {state['general_balance']:.2f} | "
         f"Day P&L: {state['day_balance']:.2f} | Overall P&L: {state['overall_balance']:.2f} | "
         f"Trades today: {state['trades_today']} | Stop: {state[STOP_REASON_KEY] or 'NONE'}"
     )
@@ -396,6 +595,10 @@ def evaluate_risk(
     stop_reason = get_stop_reason()
     if stop_reason:
         return reject(stop_reason)
+
+    eq_guard = get_equity_guard_reason()
+    if eq_guard:
+        return reject(eq_guard)
 
     state = load_daily_state()
 
@@ -496,3 +699,9 @@ def evaluate_risk(
         "sl_pips":       round(sl_pips, 1),
         "reject_reason": None,
     }
+
+
+if __name__ == "__main__":
+    if "--clear-ll" in sys.argv:
+        raise SystemExit(0 if clear_ll_stop() else 1)
+    print("Usage: python3 risk.py --clear-ll   (clears permanent Reason LL stop)")

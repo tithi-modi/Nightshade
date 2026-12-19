@@ -1,7 +1,7 @@
 """
-Nightshade Seed Engine - pull_mt5.py  v3
+Nightshade Seed Engine - pull_mt5.py  v7
 Standalone diagnostic. Run before starting main.py each session.
-Checks all four trading pairs.
+Checks all four trading pairs, percentage-based stop limits, and account alignment.
 
 Usage:
     python pull_mt5.py
@@ -13,6 +13,17 @@ import numpy as np
 import json
 import os
 import datetime
+
+from risk import (
+    compute_thresholds,
+    DAY_LOSS_STOP_PCT,
+    DAY_PROFIT_STOP_PCT,
+    OVERALL_LOSS_STOP_PCT,
+    OVERALL_PROFIT_STOP_PCT,
+    MIN_GENERAL_BALANCE_PCT,
+    EQUITY_GUARD_ENABLED,
+    EQUITY_GUARD_LOSS_PCT,
+)
 
 SYMBOLS      = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]
 TIMEFRAME    = mt5.TIMEFRAME_M15
@@ -28,6 +39,7 @@ ATR_BASELINE    = 50
 ATR_REGIME_MULT = 1.2
 RISK_PCT        = 1.0
 RR_RATIO        = 1.5
+MAX_SPREAD_PIPS = 3.0
 
 
 def sep(title: str) -> None:
@@ -116,9 +128,9 @@ for sym_name in SYMBOLS:
         f"Pip val: {pip_value:.4f} {account.currency}/lot | "
         f"Min lot: {sym.volume_min}"
     )
-    if spread_pips > 5.0:
-        print(f"         WARNING: {sym_name} spread is wide ({spread_pips:.1f} pips). "
-              f"Avoid trading now.")
+    if spread_pips > MAX_SPREAD_PIPS:
+        print(f"         WARNING: {sym_name} spread ({spread_pips:.2f} pips) > MAX_SPREAD_PIPS ({MAX_SPREAD_PIPS}). "
+              f"Entries will be skipped.")
 
 if not symbol_ok:
     print("\n  One or more symbols missing. Fix before running main.py.")
@@ -195,30 +207,50 @@ for sym_name in SYMBOLS:
     )
 
 # ---------------------------------------------------------------------------
-# 5. Daily State File
+# 5. Daily State & Percentage Limits
 # ---------------------------------------------------------------------------
 
-sep("5. DAILY STATE FILE")
+sep("5. DAILY STATE & PERCENTAGE LIMITS")
 
+ref_balance = account.balance
 if os.path.exists(STATE_FILE):
     try:
         with open(STATE_FILE, "r") as f:
             state = json.load(f)
-        today = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+        saved_init = state.get("initial_balance")
+        if saved_init:
+            ref_balance = float(saved_init)
+            diff_pct = abs(account.balance - ref_balance) / ref_balance * 100.0 if ref_balance else 0.0
+            if diff_pct > 20.0:
+                print(
+                    f"  WARNING: Account balance ({account.balance:.2f}) differs by {diff_pct:.1f}% "
+                    f"from saved initial_balance ({ref_balance:.2f}). "
+                    f"If you switched accounts, delete daily_state.json before starting."
+                )
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
         stale = state.get("date") != today
         print(f"  Date:            {state.get('date')} {'(STALE - resets on first cycle)' if stale else '(TODAY)'}")
-        print(f"  Start equity:    {state.get('start_equity')}")
-        print(f"  Trades today:    {state.get('trades_today', 0)} / 3")
-        print(f"  Losses today:    {state.get('losses_today', 0)} / 2")
-        print(f"  Circuit breaker: {state.get('circuit_breaker_active')}")
-        if state.get("circuit_breaker_active"):
-            print("  WARNING: Circuit breaker ACTIVE. Bot will not trade today.")
-        if state.get("trades_today", 0) >= 3:
-            print("  WARNING: Daily trade limit (3) already reached. No more trades today.")
+        print(f"  Initial balance: {saved_init}")
+        print(f"  General balance: {state.get('general_balance')}")
+        print(f"  Day P&L:         {state.get('day_balance', 0.0):.2f}")
+        print(f"  Overall P&L:     {state.get('overall_balance', 0.0):.2f}")
+        print(f"  Trades today:    {state.get('trades_today', 0)} (unlimited)")
+        print(f"  Stop reason:     {state.get('stop_reason') or 'NONE'}")
+        if state.get("ll_active"):
+            print("  WARNING: Permanent Reason LL stop ACTIVE. Clear with: python3 risk.py --clear-ll")
     except Exception as e:
         print(f"  WARNING: Cannot read state file: {e}")
 else:
-    print("  No state file. Created automatically on first cycle.")
+    print(f"  No state file yet. First run will record initial_balance = {account.balance:.2f}.")
+
+t = compute_thresholds(ref_balance)
+print(f"\n  Active % limits (based on {ref_balance:.2f} {account.currency}):")
+print(f"    Day loss stop (L):      {DAY_LOSS_STOP_PCT}% ({t['day_loss_stop']:.2f})")
+print(f"    Day profit stop (P):    +{DAY_PROFIT_STOP_PCT}% (+{t['day_profit_stop']:.2f})")
+print(f"    Overall loss stop (LL): {OVERALL_LOSS_STOP_PCT}% ({t['overall_loss_stop']:.2f})")
+print(f"    Min general bal (LL):   {MIN_GENERAL_BALANCE_PCT}% ({t['min_general_balance']:.2f})")
+print(f"    Overall profit (PP):    +{OVERALL_PROFIT_STOP_PCT}% (+{t['overall_profit_stop']:.2f})")
+print(f"    Equity guard enabled:   {EQUITY_GUARD_ENABLED} ({EQUITY_GUARD_LOSS_PCT}% -> {t['equity_guard_floor']:.2f})")
 
 # ---------------------------------------------------------------------------
 # 6. Open Positions — all pairs

@@ -1,11 +1,11 @@
 """
-Nightshade Seed Engine - statistics.py  v3
-Standalone analysis script. NOT imported by main.py.
+Nightshade Seed Engine - market_snapshot.py  v7
+Standalone analysis script (renamed from statistics.py). NOT imported by main.py.
 Prints current indicator state for all four pairs.
 Run manually to inspect market conditions before a session.
 
 Usage:
-    python statistics.py
+    python market_snapshot.py
 """
 
 import MetaTrader5 as mt5

@@ -27,14 +27,29 @@ Changes vs v5:
   - Bifrost flags are saved in bifrost_flags.json so a restart remembers them.
 """
 
+"""
+Nightshade Seed Engine - main.py  v7
+
+Changes vs v6:
+  - Percentage-based Bifrost trigger (-0.75% of initial balance) and emergency
+    floor (-3.5% of initial balance, closes Bifrost trade before firm loss limits).
+  - Added BIFROST_ENABLED switch (default True) to toggle Bifrost without code edits.
+  - Added spread filter (MAX_SPREAD_PIPS) to skip wide-spread entries.
+  - Added late-candle retry and stale-signal filter after restarts.
+  - Loud repeated warning when permanent Reason LL stop is active; supports
+    `--clear-ll` CLI flag to reset it manually.
+"""
+
 import MetaTrader5 as mt5
 import pandas as pd
 import numpy as np
 import time
+import calendar
 import logging
 import datetime
 import json
 import os
+import sys
 from logging.handlers import RotatingFileHandler
 
 from risk import (
@@ -44,6 +59,11 @@ from risk import (
     realized_pnl_for_position,
     record_trade_closed,
     get_stop_reason,
+    get_equity_guard_reason,
+    get_initial_balance,
+    get_broker_now,
+    clear_ll_stop,
+    compute_thresholds,
     MAX_TOTAL_OPEN_RISK_PCT,
 )
 from execution import execute_order
@@ -52,33 +72,38 @@ from execution import execute_order
 # CONFIGURATION
 # ---------------------------------------------------------------------------
 
-SYMBOLS          = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]
-TIMEFRAME        = mt5.TIMEFRAME_M15
-CANDLE_SECONDS   = 900          # 15 minutes
-WAKEUP_BUFFER    = 2            # seconds after candle close before reading
-POSITION_CHECK_S = 30           # position monitor interval between candles
+SYMBOLS              = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD"]
+TIMEFRAME            = mt5.TIMEFRAME_M15
+CANDLE_SECONDS       = 900      # 15 minutes
+WAKEUP_BUFFER        = 2        # seconds after candle close before reading
+CANDLE_RETRY_DELAY_S = 2.0      # retry delay if broker feed lags behind candle close
+CANDLE_RETRY_MAX     = 3        # max retries for a late candle
+MAX_SIGNAL_AGE_S     = 180      # skip signals older than this (e.g. mid-candle restart)
+POSITION_CHECK_S     = 30       # position monitor interval between candles
 
-RISK_PCT         = 1.0          # % of equity risked per trade
-RR_RATIO         = 1.5          # reward-to-risk ratio for static TP
-BB_PERIOD        = 20           # Bollinger Band / Z-score lookback periods
-BB_STD_MULT      = 2.5          # Z-score entry threshold (±2.5 std dev)
-ATR_PERIOD       = 14           # ATR lookback for SL sizing
-ATR_BASELINE     = 50           # ATR baseline lookback for regime filter
-ATR_REGIME_MULT  = 1.2          # ATR must be < baseline × this to allow trade
-CANDLES_TO_FETCH = 120          # must be > ATR_BASELINE + ATR_PERIOD
+RISK_PCT             = 1.0      # % of equity risked per trade
+RR_RATIO             = 1.5      # reward-to-risk ratio for static TP
+BB_PERIOD            = 20       # Bollinger Band / Z-score lookback periods
+BB_STD_MULT          = 2.5      # Z-score entry threshold (±2.5 std dev)
+ATR_PERIOD           = 14       # ATR lookback for SL sizing
+ATR_BASELINE         = 50       # ATR baseline lookback for regime filter
+ATR_REGIME_MULT      = 1.2      # ATR must be < baseline × this to allow trade
+CANDLES_TO_FETCH     = 120      # must be > ATR_BASELINE + ATR_PERIOD
+MAX_SPREAD_PIPS      = 3.0      # skip entry if current spread exceeds this (pips)
 
-LOG_DIR          = "logs"
-LOG_FILE         = os.path.join(LOG_DIR, "nightshade.log")
-MAGIC_NUMBER     = 20260818     # identifies this bot's orders in MT5 history
+LOG_DIR              = "logs"
+LOG_FILE             = os.path.join(LOG_DIR, "nightshade.log")
+MAGIC_NUMBER         = 20260818 # identifies this bot's orders in MT5 history
 
-# --- Bifrost exit strategy (hardcoded) ---------------------------------------
-BIFROST_TRIGGER       = -75.0   # floating P&L (profit + swap, as MT5 shows it) at/below this -> Bifrost
-BIFROST_EXIT_PNL      = 0.0     # a Bifrost position is closed as soon as its P&L is back at/above this
-BIFROST_NET_OF_FEES   = True    # True: the exit P&L includes round-trip commission (true breakeven)
-BIFROST_DISASTER_STOP = None    # optional floor, e.g. -400.0. None = no floor (as specified)
-BIFROST_CHECK_S       = 2       # how often Bifrost positions are checked
-BIFROST_TP_REFRESH_S  = 300     # how often the server-side breakeven TP is refreshed (swap drift)
-MAX_REGULAR_TRADES    = 1       # regular (non-Bifrost) trades allowed open at once
+# --- Bifrost exit strategy ---------------------------------------------------
+BIFROST_ENABLED           = True   # False disables arming new Bifrost positions
+BIFROST_TRIGGER_PCT       = -0.75  # % of initial balance (-0.75% = -$75 on 10K, -$37.50 on 5K)
+BIFROST_EXIT_PNL          = 0.0    # a Bifrost position is closed as soon as its P&L is back at/above this
+BIFROST_NET_OF_FEES       = True   # True: the exit P&L includes round-trip commission (true breakeven)
+BIFROST_DISASTER_STOP_PCT = -3.5   # emergency floor (% of initial balance); None = no floor
+BIFROST_CHECK_S           = 2      # how often Bifrost positions are checked
+BIFROST_TP_REFRESH_S      = 300    # how often the server-side breakeven TP is refreshed (swap drift)
+MAX_REGULAR_TRADES        = 1      # regular (non-Bifrost) trades allowed open at once
 
 BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
 BIFROST_FLAGS_FILE = os.path.join(BASE_DIR, "bifrost_flags.json")
@@ -456,6 +481,22 @@ def _bifrost_exit_pnl(pos, comm):
     return floating + 2.0 * comm      # exit commission is assumed equal to the entry commission
 
 
+def _bifrost_trigger_amount() -> float | None:
+    bal = get_initial_balance()
+    if bal is None:
+        return None
+    return round(bal * (BIFROST_TRIGGER_PCT / 100.0), 2)
+
+
+def _bifrost_floor_amount() -> float | None:
+    if BIFROST_DISASTER_STOP_PCT is None:
+        return None
+    bal = get_initial_balance()
+    if bal is None:
+        return None
+    return round(bal * (BIFROST_DISASTER_STOP_PCT / 100.0), 2)
+
+
 def _bifrost_sync_orders(pos, sym_info, comm) -> None:
     """Keeps the broker side correct: no stop loss (or the optional disaster floor)
     and a take-profit at the breakeven price."""
@@ -466,11 +507,12 @@ def _bifrost_sync_orders(pos, sym_info, comm) -> None:
     tol      = sym_info.point * 5
     is_buy   = pos.type == mt5.POSITION_TYPE_BUY
     min_dist = sym_info.trade_stops_level * sym_info.point
+    floor_amt = _bifrost_floor_amount()
 
-    # --- stop loss: none, unless the optional disaster floor is switched on ---
+    # --- stop loss: none, unless the emergency floor is enabled ---
     new_sl = 0.0
-    if BIFROST_DISASTER_STOP is not None:
-        sl_price = _price_for_profit(pos, sym_info, BIFROST_DISASTER_STOP - pos.swap)
+    if floor_amt is not None:
+        sl_price = _price_for_profit(pos, sym_info, floor_amt - pos.swap)
         valid = sl_price is not None and (
             sl_price < tick.bid - min_dist if is_buy else sl_price > tick.ask + min_dist)
         new_sl = sl_price if valid else pos.sl
@@ -520,8 +562,9 @@ def _bifrost_sync_orders(pos, sym_info, comm) -> None:
 
 
 def bifrost_check() -> None:
-    """Arms Bifrost on positions at -75 or worse, adopts positions with no stop loss,
-    closes Bifrost positions that are back at breakeven, and keeps their broker orders right."""
+    """Arms Bifrost on positions at/below BIFROST_TRIGGER_PCT, adopts positions
+    with no stop loss (when BIFROST_ENABLED), closes Bifrost positions back at
+    breakeven, and enforces the emergency floor."""
     positions = _our_open_positions()
     if positions is None:
         return
@@ -535,12 +578,17 @@ def bifrost_check() -> None:
     if gone:
         _save_bifrost_flags()
 
+    trigger_amt = _bifrost_trigger_amount()
+    floor_amt = _bifrost_floor_amount()
+
     for pos in positions:
         floating = pos.profit + pos.swap
 
         if pos.ticket not in bifrost_tickets:
-            if floating <= BIFROST_TRIGGER:
-                why = f"floating P&L {floating:.2f} <= {BIFROST_TRIGGER:.2f}"
+            if not BIFROST_ENABLED:
+                continue
+            if trigger_amt is not None and floating <= trigger_amt:
+                why = f"floating P&L {floating:.2f} <= {trigger_amt:.2f} ({BIFROST_TRIGGER_PCT}%)"
             elif not pos.sl:
                 why = "adopted: open position with no stop loss"
             else:
@@ -549,7 +597,7 @@ def bifrost_check() -> None:
             _save_bifrost_flags()
             log.warning(
                 f"BIFROST ARMED | {pos.symbol} #{pos.ticket} | {why}. "
-                f"Held until P&L is back at {BIFROST_EXIT_PNL:.2f}; it will not be closed at a loss."
+                f"Held until P&L is back at {BIFROST_EXIT_PNL:.2f}."
             )
 
         sym_info = mt5.symbol_info(pos.symbol)
@@ -570,12 +618,12 @@ def bifrost_check() -> None:
                     )
             continue
 
-        if BIFROST_DISASTER_STOP is not None and floating <= BIFROST_DISASTER_STOP:
+        if floor_amt is not None and floating <= floor_amt:
             if _throttle(f"close-{pos.ticket}", 5):
                 if close_position_market(pos, "NSD_BIFROST_FLOOR"):
                     log.critical(
-                        f"BIFROST DISASTER STOP | {pos.symbol} #{pos.ticket} closed at {floating:.2f} "
-                        f"(floor {BIFROST_DISASTER_STOP:.2f})."
+                        f"BIFROST EMERGENCY FLOOR | {pos.symbol} #{pos.ticket} closed at {floating:.2f} "
+                        f"(floor {floor_amt:.2f} / {BIFROST_DISASTER_STOP_PCT}%)."
                     )
             continue
 
@@ -695,12 +743,25 @@ def evaluate_symbol(symbol: str) -> float:
     """
     global last_evaluated
 
-    rates = mt5.copy_rates_from_pos(symbol, TIMEFRAME, 0, CANDLES_TO_FETCH)
-    sym_info = mt5.symbol_info(symbol)
+    broker_now = get_broker_now(SYMBOLS)
+    broker_ts = int(broker_now.replace(tzinfo=datetime.timezone.utc).timestamp())
+    expected_completed_ts = (broker_ts // CANDLE_SECONDS) * CANDLE_SECONDS - CANDLE_SECONDS
 
-    if rates is None or len(rates) == 0 or sym_info is None:
-        log.error(f"{symbol}: Failed to fetch candle data or symbol info.")
-        return 0.0
+    rates = None
+    sym_info = None
+    for attempt in range(CANDLE_RETRY_MAX + 1):
+        rates = mt5.copy_rates_from_pos(symbol, TIMEFRAME, 0, CANDLES_TO_FETCH)
+        sym_info = mt5.symbol_info(symbol)
+        if rates is None or len(rates) < 2 or sym_info is None:
+            if attempt < CANDLE_RETRY_MAX:
+                time.sleep(CANDLE_RETRY_DELAY_S)
+                continue
+            log.error(f"{symbol}: Failed to fetch candle data or symbol info.")
+            return 0.0
+        latest_completed_ts = int(rates[-2]["time"])
+        if latest_completed_ts >= expected_completed_ts or attempt == CANDLE_RETRY_MAX:
+            break
+        time.sleep(CANDLE_RETRY_DELAY_S)
 
     df        = compute_indicators(rates, symbol)
     completed = df.iloc[-2]
@@ -711,6 +772,15 @@ def evaluate_symbol(symbol: str) -> float:
         return current_sma
 
     last_evaluated[symbol] = candle_time
+
+    candle_close_ts = calendar.timegm(candle_time.timetuple()) + CANDLE_SECONDS
+    signal_age_s = broker_ts - candle_close_ts
+    if signal_age_s > MAX_SIGNAL_AGE_S:
+        log.info(
+            f"{symbol}: Candle {candle_time} is {signal_age_s}s old (> {MAX_SIGNAL_AGE_S}s); "
+            f"skipping stale signal."
+        )
+        return current_sma
 
     sig        = completed["signal"]
     signal_str = "BUY" if sig == 1 else ("SELL" if sig == -1 else "HOLD")
@@ -743,10 +813,24 @@ def evaluate_symbol(symbol: str) -> float:
         )
         return current_sma
 
+    eq_guard = get_equity_guard_reason()
+    if eq_guard:
+        log.warning(f"{symbol}: {signal_str} skipped — {eq_guard}")
+        return current_sma
+
     tick = mt5.symbol_info_tick(symbol)
     if tick is None:
         log.error(f"{symbol}: Cannot read current tick. Skipping.")
         return current_sma
+
+    spread_pips = (tick.ask - tick.bid) / (sym_info.point * 10)
+    if spread_pips > MAX_SPREAD_PIPS:
+        log.info(
+            f"{symbol}: Signal {signal_str} skipped — spread {spread_pips:.2f} pips "
+            f"> max {MAX_SPREAD_PIPS:.2f} pips."
+        )
+        return current_sma
+
     current_price = tick.ask if signal_str == "BUY" else tick.bid
 
     log.info(f"{symbol}: Passing to Risk Engine...")
@@ -794,12 +878,18 @@ def run_all_symbols() -> dict[str, float]:
     stop_reason = get_stop_reason()
     if stop_reason:
         state = load_daily_state()
-        log.warning(
-            f"TRADING STOPPED | {stop_reason} | "
-            f"General: {state.get('general_balance', 0.0):.2f} | "
-            f"Day: {state.get('day_balance', 0.0):.2f} | "
-            f"Overall: {state.get('overall_balance', 0.0):.2f}"
-        )
+        if "Reason LL" in stop_reason and _throttle("ll-loud-warning", 60):
+            log.critical(
+                f"PERMANENT STOP (Reason LL) ACTIVE — new trades blocked (open positions still managed). "
+                f"Run 'python3 risk.py --clear-ll' to clear manually. | {stop_reason}"
+            )
+        else:
+            log.warning(
+                f"TRADING STOPPED | {stop_reason} | "
+                f"General: {state.get('general_balance', 0.0):.2f} | "
+                f"Day: {state.get('day_balance', 0.0):.2f} | "
+                f"Overall: {state.get('overall_balance', 0.0):.2f}"
+            )
 
     for symbol in SYMBOLS:
         try:
@@ -812,14 +902,17 @@ def run_all_symbols() -> dict[str, float]:
 
 
 if __name__ == "__main__":
+    if "--clear-ll" in sys.argv:
+        raise SystemExit(0 if clear_ll_stop() else 1)
+
     log.info("=" * 60)
-    log.info("NIGHTSHADE SEED ENGINE STARTING — MULTI-PAIR v6")
+    log.info("NIGHTSHADE SEED ENGINE STARTING — MULTI-PAIR v7")
     log.info(f"Pairs:  {', '.join(SYMBOLS)}")
-    log.info(f"Risk:   {RISK_PCT}% per trade | RR: {RR_RATIO} | "
-             f"Daily trades: UNLIMITED | Max total open risk: {MAX_TOTAL_OPEN_RISK_PCT}%")
-    log.info(f"Bifrost: trigger {BIFROST_TRIGGER:.0f} -> hold until {BIFROST_EXIT_PNL:.0f} "
-             f"(net of fees: {BIFROST_NET_OF_FEES}) | Max regular trades: {MAX_REGULAR_TRADES} | "
-             f"Doomsday file: {DOOMSDAY_FILE}")
+    log.info(f"Risk:   {RISK_PCT}% per trade | RR: {RR_RATIO} | Max spread: {MAX_SPREAD_PIPS} pips | "
+             f"Max total open risk: {MAX_TOTAL_OPEN_RISK_PCT}%")
+    log.info(f"Bifrost: enabled={BIFROST_ENABLED} | trigger {BIFROST_TRIGGER_PCT}% -> hold until {BIFROST_EXIT_PNL:.0f} "
+             f"| emergency floor: {BIFROST_DISASTER_STOP_PCT}% (net of fees: {BIFROST_NET_OF_FEES}) | "
+             f"Max regular trades: {MAX_REGULAR_TRADES} | Doomsday file: {DOOMSDAY_FILE}")
     log.info("=" * 60)
 
     if doomsday_requested():
@@ -836,6 +929,15 @@ if __name__ == "__main__":
         log.critical("Cannot reconcile state from MT5 history. Refusing to trade with uncertain limits.")
         mt5.shutdown()
         raise SystemExit(1)
+
+    init_bal = state.get("initial_balance")
+    if init_bal:
+        t = compute_thresholds(float(init_bal))
+        log.info(
+            f"Thresholds ({init_bal:.2f}) | Day L/P: {t['day_loss_stop']:.2f} / +{t['day_profit_stop']:.2f} | "
+            f"Overall LL/PP: {t['overall_loss_stop']:.2f} / +{t['overall_profit_stop']:.2f} | "
+            f"Min balance: {t['min_general_balance']:.2f}"
+        )
 
     if state.get("stop_reason"):
         log.warning(f"TRADING STOPPED AT STARTUP | {state['stop_reason']}")

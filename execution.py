@@ -11,11 +11,24 @@ Changes vs v2:
   - No mt5.initialize() / mt5.shutdown()
 """
 
+"""
+Nightshade Seed Engine - execution.py  v7  (Layer 4)
+
+Changes vs v3:
+  - Idempotent retries: removed TRADE_RETCODE_TIMEOUT from RETRYABLE_RETCODES
+    and added a pre-retry positions_get() check so a delayed fill cannot cause
+    a double entry.
+"""
+
 import MetaTrader5 as mt5
 import time
 import logging
 
 from risk import record_trade_opened
+
+# ---------------------------------------------------------------------------
+# CONFIGURATION
+# ---------------------------------------------------------------------------
 
 MAGIC_NUMBER      = 20260818
 MAX_DEVIATION     = 20       # max slippage in points
@@ -25,11 +38,21 @@ RETRYABLE_RETCODES = {
     mt5.TRADE_RETCODE_REQUOTE,
     mt5.TRADE_RETCODE_CONNECTION,
     mt5.TRADE_RETCODE_PRICE_CHANGED,
-    mt5.TRADE_RETCODE_TIMEOUT,
     mt5.TRADE_RETCODE_PRICE_OFF,
     mt5.TRADE_RETCODE_REJECT,
     mt5.TRADE_RETCODE_ERROR,
 }
+
+
+def _our_symbol_tickets(symbol: str) -> set[int] | None:
+    """Returns set of open position tickets for symbol & MAGIC_NUMBER, or None on MT5 error."""
+    positions = mt5.positions_get(symbol=symbol)
+    if positions is None:
+        code, _ = mt5.last_error()
+        if code == 1:
+            return set()
+        return None
+    return {p.ticket for p in positions if p.magic == MAGIC_NUMBER}
 
 
 def _build_request(trade_proposal: dict, filling_mode: int) -> dict | None:
@@ -57,7 +80,7 @@ def _build_request(trade_proposal: dict, filling_mode: int) -> dict | None:
         "tp":           trade_proposal["tp_price"],
         "deviation":    MAX_DEVIATION,
         "magic":        MAGIC_NUMBER,
-        "comment":      "NSD_SEED_v3",
+        "comment":      "NSD_SEED_v7",
         "type_time":    mt5.ORDER_TIME_GTC,
         "type_filling": filling_mode,
     }
@@ -71,7 +94,8 @@ def execute_order(
     Sends a validated trade proposal to MT5 as a market order.
     On success, increments the daily trade counter in daily_state.json.
 
-    Attempts IOC filling first, FOK on retry.
+    Attempts IOC filling first, FOK on retry after verifying no position
+    already opened.
     Returns True if order filled, False otherwise.
     Does NOT call mt5.initialize() / mt5.shutdown().
     """
@@ -90,6 +114,11 @@ def execute_order(
         return False
     if not sym.visible:
         log.error(f"[{symbol}] Not visible in Market Watch. Aborting.")
+        return False
+
+    pre_tickets = _our_symbol_tickets(symbol)
+    if pre_tickets is None:
+        log.error(f"[{symbol}] Cannot read existing positions before order_send. Aborting.")
         return False
 
     # --- First attempt: IOC ---
@@ -121,16 +150,30 @@ def execute_order(
             f"{trade_proposal['signal']} {trade_proposal['lot_size']} lots | "
             f"Fill: {result.price:.5f}"
         )
-        record_trade_opened()   # increment daily trade counter
+        record_trade_opened()
         return True
 
-    # --- Retryable error handling ---
+    # --- Retryable error handling (idempotent) ---
     if result.retcode in RETRYABLE_RETCODES:
         log.warning(
             f"[{symbol}] Retcode {result.retcode} ({result.comment}) is retryable. "
-            f"Retrying with FOK in {RETRY_WAIT_S}s..."
+            f"Waiting {RETRY_WAIT_S}s and checking positions before FOK retry..."
         )
         time.sleep(RETRY_WAIT_S)
+
+        post_tickets = _our_symbol_tickets(symbol)
+        if post_tickets is None:
+            log.error(f"[{symbol}] Cannot verify open positions before retry. Aborting to prevent double fill.")
+            return False
+
+        new_tickets = post_tickets - pre_tickets
+        if new_tickets:
+            log.warning(
+                f"[{symbol}] Position(s) {sorted(new_tickets)} appeared after retcode {result.retcode}; "
+                f"treating first order as filled and skipping retry."
+            )
+            record_trade_opened()
+            return True
 
         retry_req = _build_request(trade_proposal, mt5.ORDER_FILLING_FOK)
         if retry_req is None:
@@ -153,7 +196,7 @@ def execute_order(
                 f"{trade_proposal['signal']} {trade_proposal['lot_size']} lots | "
                 f"Fill: {retry_result.price:.5f}"
             )
-            record_trade_opened()   # increment daily trade counter
+            record_trade_opened()
             return True
 
         log.error(
